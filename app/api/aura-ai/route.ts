@@ -15,6 +15,8 @@ import type {
 } from "@/lib/types";
 
 const GROQ_URL = "https://api.groq.com/openai/v1/chat/completions";
+const GEMINI_URL =
+  "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent";
 const VISION_MODEL = "meta-llama/llama-4-scout-17b-16e-instruct";
 const TEXT_MODEL = "llama-3.3-70b-versatile";
 
@@ -62,6 +64,26 @@ function isRasterDataUrl(url?: string): url is string {
   );
 }
 
+function parseJsonSafe<T>(raw: string): T | null {
+  try {
+    const cleaned = raw
+      .trim()
+      .replace(/^```json\s*/i, "")
+      .replace(/^```\s*/i, "")
+      .replace(/\s*```$/i, "")
+      .trim();
+    return JSON.parse(cleaned) as T;
+  } catch {
+    return null;
+  }
+}
+
+function splitDataUrl(dataUrl: string): { mimeType: string; data: string } | null {
+  const match = /^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/.exec(dataUrl);
+  if (!match) return null;
+  return { mimeType: match[1], data: match[2] };
+}
+
 async function callGroqJson<T>(params: {
   apiKey: string;
   model: string;
@@ -83,6 +105,7 @@ async function callGroqJson<T>(params: {
   try {
     const res = await fetch(GROQ_URL, {
       method: "POST",
+      signal: AbortSignal.timeout(20000),
       headers: {
         "Content-Type": "application/json",
         Authorization: `Bearer ${apiKey}`,
@@ -109,11 +132,123 @@ async function callGroqJson<T>(params: {
       return null;
     }
 
-    const parsed = JSON.parse(rawContent) as T;
-    return parsed;
+    return parseJsonSafe<T>(rawContent);
   } catch {
     return null;
   }
+}
+
+async function callGeminiJson<T>(params: {
+  apiKey: string;
+  systemPrompt: string;
+  userText: string;
+  imageDataUrl?: string;
+  temperature?: number;
+}): Promise<T | null> {
+  const { apiKey, systemPrompt, userText, imageDataUrl, temperature = 0.4 } = params;
+
+  const parts: Array<
+    { text: string } | { inlineData: { mimeType: string; data: string } }
+  > = [{ text: userText }];
+
+  if (imageDataUrl && isRasterDataUrl(imageDataUrl)) {
+    const split = splitDataUrl(imageDataUrl);
+    if (split) {
+      parts.push({ inlineData: split });
+    }
+  }
+
+  try {
+    const res = await fetch(GEMINI_URL, {
+      method: "POST",
+      signal: AbortSignal.timeout(25000),
+      headers: {
+        "Content-Type": "application/json",
+        "x-goog-api-key": apiKey,
+      },
+      body: JSON.stringify({
+        systemInstruction: {
+          parts: [{ text: systemPrompt }],
+        },
+        contents: [
+          {
+            role: "user",
+            parts,
+          },
+        ],
+        generationConfig: {
+          temperature,
+          maxOutputTokens: 1600,
+          responseMimeType: "application/json",
+        },
+      }),
+    });
+
+    if (!res.ok) {
+      return null;
+    }
+
+    const data = await res.json();
+    const responseParts = data?.candidates?.[0]?.content?.parts;
+    if (!Array.isArray(responseParts)) {
+      return null;
+    }
+
+    const rawText = responseParts
+      .map((p: { text?: string }) => (typeof p?.text === "string" ? p.text : ""))
+      .join("")
+      .trim();
+
+    if (!rawText) {
+      return null;
+    }
+
+    return parseJsonSafe<T>(rawText);
+  } catch {
+    return null;
+  }
+}
+
+async function callDualAiJson<T>(params: {
+  groqKey: string;
+  geminiKey: string;
+  groqModel: string;
+  systemPrompt: string;
+  userText: string;
+  imageDataUrl?: string;
+  temperature?: number;
+}): Promise<{ data: T; provider: "groq" | "gemini" } | null> {
+  const { groqKey, geminiKey, groqModel, systemPrompt, userText, imageDataUrl, temperature } =
+    params;
+
+  if (groqKey) {
+    const groqData = await callGroqJson<T>({
+      apiKey: groqKey,
+      model: groqModel,
+      systemPrompt,
+      userText,
+      imageDataUrl,
+      temperature,
+    });
+    if (groqData) {
+      return { data: groqData, provider: "groq" };
+    }
+  }
+
+  if (geminiKey) {
+    const geminiData = await callGeminiJson<T>({
+      apiKey: geminiKey,
+      systemPrompt,
+      userText,
+      imageDataUrl,
+      temperature,
+    });
+    if (geminiData) {
+      return { data: geminiData, provider: "gemini" };
+    }
+  }
+
+  return null;
 }
 
 /* ------------------------------------------------------------------ */
@@ -423,7 +558,9 @@ export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
     const action = body?.action as string | undefined;
-    const apiKey = process.env.GROQ_API_KEY?.trim() || "";
+    const groqKey = process.env.GROQ_API_KEY?.trim() || "";
+    const geminiKey = process.env.GEMINI_API_KEY?.trim() || "";
+    const hasAiKey = Boolean(groqKey || geminiKey);
 
     if (!action) {
       return NextResponse.json({ error: "Missing action parameter." }, { status: 400 });
@@ -434,8 +571,8 @@ export async function POST(req: NextRequest) {
       const imageDataUrl: string | undefined = body?.imageDataUrl;
       const fileName: string = body?.fileName || "";
 
-      if (apiKey && isRasterDataUrl(imageDataUrl)) {
-        const aiResult = await callGroqJson<{
+      if (hasAiKey && isRasterDataUrl(imageDataUrl)) {
+        const aiWrapped = await callDualAiJson<{
           name?: string;
           category?: WardrobeCategory;
           primaryColor?: string;
@@ -448,8 +585,9 @@ export async function POST(req: NextRequest) {
           tags?: string[];
           estimatedPricePkr?: number;
         }>({
-          apiKey,
-          model: VISION_MODEL,
+          groqKey,
+          geminiKey,
+          groqModel: VISION_MODEL,
           imageDataUrl,
           systemPrompt: `You are Aura Bliss Fashion Vision AI. Inspect the clothing item photo and return STRICT JSON only with keys:
 name (string, concise luxury fashion title),
@@ -466,7 +604,8 @@ estimatedPricePkr (number in PKR between 1500 and 35000).`,
           userText: `Analyze this garment image (${fileName || "uploaded item"}) and classify all fashion attributes accurately.`,
         });
 
-        if (aiResult && aiResult.name) {
+        const aiResult = aiWrapped?.data;
+        if (aiWrapped && aiResult && aiResult.name) {
           return NextResponse.json({
             name: aiResult.name,
             category: VALID_CATEGORIES.includes(aiResult.category as WardrobeCategory)
@@ -495,6 +634,7 @@ estimatedPricePkr (number in PKR between 1500 and 35000).`,
                 ? Math.round(aiResult.estimatedPricePkr)
                 : 5500,
             source: "ai",
+            provider: aiWrapped.provider,
           });
         }
       }
@@ -524,8 +664,8 @@ estimatedPricePkr (number in PKR between 1500 and 35000).`,
         tags: w.tags,
       }));
 
-      if (apiKey) {
-        const aiResult = await callGroqJson<{
+      if (hasAiKey) {
+        const aiWrapped = await callDualAiJson<{
           outfits?: Array<{
             title: string;
             itemIds: string[];
@@ -535,8 +675,9 @@ estimatedPricePkr (number in PKR between 1500 and 35000).`,
             accessoryTip: string;
           }>;
         }>({
-          apiKey,
-          model: TEXT_MODEL,
+          groqKey,
+          geminiKey,
+          groqModel: TEXT_MODEL,
           systemPrompt: `You are Maryam's luxury fashion stylist at Aura Bliss. Assemble exactly 3 distinct outfit combinations ONLY using valid item IDs from the user's wardrobe JSON. Return STRICT JSON:
 {
   "outfits": [
@@ -556,8 +697,9 @@ Style Vibe: ${vibe}
 Wardrobe Items: ${JSON.stringify(compactWardrobe)}`,
         });
 
+        const aiResult = aiWrapped?.data;
         const validIds = new Set(wardrobe.map((w) => w.id));
-        if (aiResult?.outfits && Array.isArray(aiResult.outfits) && aiResult.outfits.length > 0) {
+        if (aiWrapped && aiResult?.outfits && Array.isArray(aiResult.outfits) && aiResult.outfits.length > 0) {
           const cleaned: GeneratedOutfit[] = aiResult.outfits.slice(0, 3).map((o, idx) => {
             const filteredIds = (Array.isArray(o.itemIds) ? o.itemIds : []).filter((id) =>
               validIds.has(id)
@@ -578,7 +720,7 @@ Wardrobe Items: ${JSON.stringify(compactWardrobe)}`,
                 o.accessoryTip || "Complete with brushed rose-gold studs and a structured bag.",
             };
           });
-          return NextResponse.json({ outfits: cleaned, source: "ai" });
+          return NextResponse.json({ outfits: cleaned, source: "ai", provider: aiWrapped.provider });
         }
       }
 
@@ -592,10 +734,11 @@ Wardrobe Items: ${JSON.stringify(compactWardrobe)}`,
       const garmentCategory: string = body?.garmentCategory || "Tops";
       const garmentColor: string = body?.garmentColor || "Champagne";
 
-      if (apiKey && isRasterDataUrl(previewImageUrl)) {
-        const aiResult = await callGroqJson<TryOnReviewResponse>({
-          apiKey,
-          model: VISION_MODEL,
+      if (hasAiKey && isRasterDataUrl(previewImageUrl)) {
+        const aiWrapped = await callDualAiJson<TryOnReviewResponse>({
+          groqKey,
+          geminiKey,
+          groqModel: VISION_MODEL,
           imageDataUrl: previewImageUrl,
           systemPrompt: `You are a luxury couture tailor and virtual fitting stylist at Aura Bliss. Analyze the virtual try-on composite image and return STRICT JSON:
 {
@@ -608,7 +751,8 @@ Wardrobe Items: ${JSON.stringify(compactWardrobe)}`,
           userText: `Evaluate this virtual try-on preview featuring "${garmentName}" (${garmentCategory}, ${garmentColor}).`,
         });
 
-        if (aiResult && aiResult.silhouetteVerdict) {
+        const aiResult = aiWrapped?.data;
+        if (aiWrapped && aiResult && aiResult.silhouetteVerdict) {
           return NextResponse.json({
             fitScore: Math.min(99, Math.max(70, Math.round(Number(aiResult.fitScore) || 90))),
             silhouetteVerdict: aiResult.silhouetteVerdict,
@@ -618,6 +762,7 @@ Wardrobe Items: ${JSON.stringify(compactWardrobe)}`,
               ? aiResult.recommendedAccessories.slice(0, 3)
               : ["Champagne gold studs", "Neutral structured clutch"],
             source: "ai",
+            provider: aiWrapped.provider,
           });
         }
       }
@@ -636,15 +781,16 @@ Wardrobe Items: ${JSON.stringify(compactWardrobe)}`,
 
       const wardrobeSummary = wardrobe.map((w) => `${w.name} (${w.category}, ${w.primaryColor}, ${w.pattern}, ${w.formality})`);
 
-      if (apiKey) {
+      if (hasAiKey) {
         const useVision = isRasterDataUrl(imageDataUrl);
-        const aiResult = await callGroqJson<{
+        const aiWrapped = await callDualAiJson<{
           reply: string;
           recommendedPieceNames: string[];
           actionableTips: string[];
         }>({
-          apiKey,
-          model: useVision ? VISION_MODEL : TEXT_MODEL,
+          groqKey,
+          geminiKey,
+          groqModel: useVision ? VISION_MODEL : TEXT_MODEL,
           imageDataUrl: useVision ? imageDataUrl : undefined,
           temperature: 0.55,
           systemPrompt: `You are Aura Bliss Personal Stylist — an encouraging, editorial luxury fashion advisor created by Maryam Fatima. Reference the user's actual wardrobe items when relevant. Return STRICT JSON:
@@ -658,7 +804,8 @@ Recent Chat Context: ${JSON.stringify(history)}
 User's Current Smart Wardrobe: ${JSON.stringify(wardrobeSummary)}`,
         });
 
-        if (aiResult && aiResult.reply) {
+        const aiResult = aiWrapped?.data;
+        if (aiWrapped && aiResult && aiResult.reply) {
           return NextResponse.json({
             reply: aiResult.reply,
             recommendedPieceNames: Array.isArray(aiResult.recommendedPieceNames)
@@ -668,6 +815,7 @@ User's Current Smart Wardrobe: ${JSON.stringify(wardrobeSummary)}`,
               ? aiResult.actionableTips.slice(0, 3)
               : [],
             source: "ai",
+            provider: aiWrapped.provider,
           });
         }
       }
@@ -723,10 +871,11 @@ User's Current Smart Wardrobe: ${JSON.stringify(wardrobeSummary)}`,
         );
       }
 
-      if (apiKey) {
-        const aiResult = await callGroqJson<ColorMatchResponse>({
-          apiKey,
-          model: TEXT_MODEL,
+      if (hasAiKey) {
+        const aiWrapped = await callDualAiJson<ColorMatchResponse>({
+          groqKey,
+          geminiKey,
+          groqModel: TEXT_MODEL,
           systemPrompt: `You are Aura Bliss Color Theory & Textile Expert. Analyze the compatibility of the selected garments/swatches and return STRICT JSON:
 {
   "compatibilityScore": number (0-100),
@@ -740,11 +889,13 @@ User's Current Smart Wardrobe: ${JSON.stringify(wardrobeSummary)}`,
           userText: `Analyze pairing compatibility for these ${items.length} pieces: ${JSON.stringify(items)}`,
         });
 
-        if (aiResult && typeof aiResult.compatibilityScore === "number") {
+        const aiResult = aiWrapped?.data;
+        if (aiWrapped && aiResult && typeof aiResult.compatibilityScore === "number") {
           return NextResponse.json({
             ...aiResult,
             compatibilityScore: Math.min(100, Math.max(0, Math.round(aiResult.compatibilityScore))),
             source: "ai",
+            provider: aiWrapped.provider,
           });
         }
       }
@@ -756,7 +907,7 @@ User's Current Smart Wardrobe: ${JSON.stringify(wardrobeSummary)}`,
     if (action === "wardrobe-insights") {
       const wardrobe: WardrobeItem[] = Array.isArray(body?.wardrobe) ? body.wardrobe : [];
 
-      if (apiKey && wardrobe.length > 0) {
+      if (hasAiKey && wardrobe.length > 0) {
         const compact = wardrobe.map((w) => ({
           name: w.name,
           category: w.category,
@@ -767,9 +918,10 @@ User's Current Smart Wardrobe: ${JSON.stringify(wardrobeSummary)}`,
           estimatedPricePkr: w.estimatedPricePkr,
         }));
 
-        const aiResult = await callGroqJson<WardrobeInsightsResponse>({
-          apiKey,
-          model: TEXT_MODEL,
+        const aiWrapped = await callDualAiJson<WardrobeInsightsResponse>({
+          groqKey,
+          geminiKey,
+          groqModel: TEXT_MODEL,
           systemPrompt: `You are Aura Bliss Wardrobe Strategist. Audit the user's digital closet and return STRICT JSON:
 {
   "wardrobePersonality": "string (3-5 words)",
@@ -789,7 +941,8 @@ User's Current Smart Wardrobe: ${JSON.stringify(wardrobeSummary)}`,
           userText: `Audit this wardrobe (${wardrobe.length} items): ${JSON.stringify(compact)}`,
         });
 
-        if (aiResult && aiResult.summary) {
+        const aiResult = aiWrapped?.data;
+        if (aiWrapped && aiResult && aiResult.summary) {
           return NextResponse.json({
             ...aiResult,
             gaps: Array.isArray(aiResult.gaps) ? aiResult.gaps.slice(0, 3) : [],
@@ -797,6 +950,7 @@ User's Current Smart Wardrobe: ${JSON.stringify(wardrobeSummary)}`,
               ? aiResult.stylingStrengths.slice(0, 3)
               : [],
             source: "ai",
+            provider: aiWrapped.provider,
           });
         }
       }
